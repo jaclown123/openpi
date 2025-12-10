@@ -18,6 +18,8 @@ import safetensors
 import torch
 
 from openpi.models_pytorch import pi0_pytorch
+from openpi.models.quantization import QuantConfig
+from openpi.models import quant_utils
 from openpi.shared import image_tools
 import openpi.shared.array_typing as at
 
@@ -220,6 +222,9 @@ class BaseModelConfig(abc.ABC):
     action_horizon: int
     # Tokenized prompt maximum length.
     max_token_len: int
+    
+    # Quantization configuration (optional).
+    quant_config: QuantConfig | None = None
 
     @property
     @abc.abstractmethod
@@ -231,13 +236,60 @@ class BaseModelConfig(abc.ABC):
         """Create a new model, initializing parameters."""
 
     def load(self, params: at.Params, *, remove_extra_params: bool = True) -> "BaseModel":
-        """Create a model with the given parameters."""
+        """Create a model with the given parameters.
+        
+        This method supports loading both regular float parameters and converting
+        them to quantized format if quant_config is enabled.
+        
+        Args:
+            params: Parameters to load (typically from a checkpoint).
+            remove_extra_params: If True, remove parameters in checkpoint that
+                don't exist in the model.
+        
+        Returns:
+            Model with loaded parameters.
+        """
         model = nnx.eval_shape(self.create, jax.random.key(0))
         graphdef, state = nnx.split(model)
-        if remove_extra_params:
-            params = ocp.transform_utils.intersect_trees(state.to_pure_dict(), params)
-        at.check_pytree_equality(expected=state.to_pure_dict(), got=params, check_shapes=True, check_dtypes=False)
-        state.replace_by_pure_dict(params)
+        state_dict = state.to_pure_dict()
+        
+        # Check if quantization is enabled
+        qcfg = self.quant_config
+        use_quant = qcfg is not None and qcfg.enable
+        
+        if not use_quant:
+            # Original path: direct parameter loading
+            if remove_extra_params:
+                params = ocp.transform_utils.intersect_trees(state_dict, params)
+            at.check_pytree_equality(
+                expected=state_dict,
+                got=params,
+                check_shapes=True,
+                check_dtypes=False
+            )
+            state.replace_by_pure_dict(params)
+        else:
+            # Quantization path: convert float params to quantized format
+            logger.info("Loading parameters with quantization enabled")
+            
+            # Build quantized parameter tree from float checkpoint
+            quant_params = quant_utils.build_quantized_params(
+                state_tree=state_dict,
+                ckpt_tree=params,
+                qcfg=qcfg,
+            )
+            
+            # Verify structure matches
+            at.check_pytree_equality(
+                expected=state_dict,
+                got=quant_params,
+                check_shapes=True,
+                check_dtypes=False
+            )
+            
+            # Load quantized parameters
+            state.replace_by_pure_dict(quant_params)
+        
         return nnx.merge(graphdef, state)
 
     def load_pytorch(self, train_config, weight_path: str):

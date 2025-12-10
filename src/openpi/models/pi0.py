@@ -9,6 +9,7 @@ from typing_extensions import override
 
 from openpi.models import model as _model
 from openpi.models import pi0_config
+from openpi.models import quant_linear
 import openpi.models.gemma as _gemma
 import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
@@ -69,6 +70,40 @@ class Pi0(_model.BaseModel):
         self.pi05 = config.pi05
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
+        
+        # Determine whether to use quantized Linear layers
+        qcfg = config.quant_config
+        use_quant = qcfg is not None and qcfg.enable
+        
+        # Helper function to decide if a layer should be quantized based on patterns
+        def should_quantize(layer_name: str, module_name: str | None = None) -> bool:
+            """Check if layer should be quantized based on config patterns."""
+            if not use_quant:
+                return False
+            return qcfg.should_quantize_layer(layer_name, module_name)
+        
+        # Factory function to create Linear or QuantLinear based on layer name
+        def create_linear(layer_name: str, in_features: int, out_features: int, 
+                         *, rngs: nnx.Rngs, use_bias: bool = True, 
+                         module_name: str | None = None):
+            """Create Linear or QuantLinear based on quantization config."""
+            if should_quantize(layer_name, module_name):
+                logger.info(f"Quantizing layer '{layer_name}' with {qcfg.dtype} ({qcfg.num_bits}-bit)")
+                return quant_linear.QuantLinear(
+                    in_features=in_features,
+                    out_features=out_features,
+                    rngs=rngs,
+                    use_bias=use_bias,
+                    num_bits=qcfg.num_bits,
+                )
+            else:
+                return nnx.Linear(
+                    in_features=in_features,
+                    out_features=out_features,
+                    rngs=rngs,
+                    use_bias=use_bias,
+                )
+        
         # TODO: rewrite gemma in NNX. For now, use bridge.
         llm = nnx_bridge.ToNNX(
             _gemma.Module(
@@ -89,15 +124,32 @@ class Pi0(_model.BaseModel):
         )
         img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
         self.PaliGemma = nnx.Dict(llm=llm, img=img)
-        self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
+        
+        # Create action-related layers with selective quantization
+        # Note: Layer names use dot notation to match against patterns
+        self.action_in_proj = create_linear(
+            "action_in_proj", config.action_dim, action_expert_config.width, rngs=rngs
+        )
         if config.pi05:
-            self.time_mlp_in = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
-            self.time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+            self.time_mlp_in = create_linear(
+                "time_mlp_in", action_expert_config.width, action_expert_config.width, rngs=rngs
+            )
+            self.time_mlp_out = create_linear(
+                "time_mlp_out", action_expert_config.width, action_expert_config.width, rngs=rngs
+            )
         else:
-            self.state_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
-            self.action_time_mlp_in = nnx.Linear(2 * action_expert_config.width, action_expert_config.width, rngs=rngs)
-            self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
-        self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
+            self.state_proj = create_linear(
+                "state_proj", config.action_dim, action_expert_config.width, rngs=rngs
+            )
+            self.action_time_mlp_in = create_linear(
+                "action_time_mlp_in", 2 * action_expert_config.width, action_expert_config.width, rngs=rngs
+            )
+            self.action_time_mlp_out = create_linear(
+                "action_time_mlp_out", action_expert_config.width, action_expert_config.width, rngs=rngs
+            )
+        self.action_out_proj = create_linear(
+            "action_out_proj", action_expert_config.width, config.action_dim, rngs=rngs
+        )
 
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
