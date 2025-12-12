@@ -1,5 +1,5 @@
 import dataclasses
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import flax.nnx as nnx
 import jax
@@ -13,6 +13,20 @@ import openpi.shared.nnx_utils as nnx_utils
 
 if TYPE_CHECKING:
     from openpi.models.pi0 import Pi0
+
+
+@dataclasses.dataclass(frozen=True)
+class FakeQuantConfig:
+    """Configuration for fake quantization of LLM MLP weights.
+    
+    This simulates weight-only quantization by discretizing weights as if they
+    were quantized to intX and then dequantized back to float, without actually
+    using quantized kernels.
+    """
+    enable: bool = False
+    num_bits: int = 8  # 4 or 8
+    quant_type: Literal["symmetric", "asymmetric"] = "symmetric"
+    per_channel: bool = True  # If False, use per-tensor quantization
 
 
 @dataclasses.dataclass(frozen=True)
@@ -31,6 +45,9 @@ class Pi0Config(_model.BaseModelConfig):
     pi05: bool = False
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
+    
+    # Fake quantization config for LLM MLP weights
+    fake_quant_config: FakeQuantConfig | None = None
 
     def __post_init__(self):
         if self.max_token_len is None:
@@ -50,6 +67,36 @@ class Pi0Config(_model.BaseModelConfig):
         from openpi.models.pi0 import Pi0
 
         return Pi0(self, rngs=nnx.Rngs(rng))
+
+    @override
+    def load(self, params: at.Params, *, remove_extra_params: bool = True) -> "Pi0":
+        """Create a model with the given parameters, optionally applying fake quantization.
+        
+        If fake_quant_config is enabled, applies fake quantization to LLM MLP weights
+        after loading the parameters.
+        
+        Args:
+            params: Parameters to load (typically from a checkpoint).
+            remove_extra_params: If True, remove parameters in checkpoint that
+                don't exist in the model.
+        
+        Returns:
+            Model with loaded parameters and optional fake quantization applied.
+        """
+        # Apply fake quantization if enabled
+        if self.fake_quant_config is not None and self.fake_quant_config.enable:
+            from openpi.models import fake_quant
+            
+            fake_quant.apply_fake_quant_after_loading(
+                params,
+                enable=True,
+                num_bits=self.fake_quant_config.num_bits,
+                quant_type=self.fake_quant_config.quant_type,
+                per_channel=self.fake_quant_config.per_channel,
+            )
+        
+        # Use parent class implementation to load the model
+        return super().load(params, remove_extra_params=remove_extra_params)
 
     @override
     def inputs_spec(self, *, batch_size: int = 1) -> tuple[_model.Observation, _model.Actions]:
